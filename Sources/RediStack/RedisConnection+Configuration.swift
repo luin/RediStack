@@ -90,6 +90,8 @@ extension RedisConnection {
         public let sslMode: Bool?
         public let sslClientCertificate: [UInt8]?
         public let sslPrivateKey: NIOSSLPrivateKey?
+        /// How long a TLS connection waits for the handshake to finish before it fails.
+        public var tlsHandshakeTimeout: TimeAmount = .seconds(10)
         
         internal let address: SocketAddress
         

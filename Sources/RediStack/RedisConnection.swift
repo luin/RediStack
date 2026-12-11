@@ -19,9 +19,38 @@ import Metrics
 import NIO
 import NIOConcurrencyHelpers
 import NIOSSL
+import NIOTLS
 
 extension RedisConnection {
     
+    /// The TLS handler for a connection that asked for TLS. A client certificate
+    /// that cannot be read is an error, not a certificate left out.
+    internal static func makeTLSHandler(for config: Configuration) throws -> NIOSSLClientHandler {
+        var tlsConfiguration = TLSConfiguration.makeClientConfiguration()
+        if let bytes = config.sslClientCertificate {
+            tlsConfiguration.certificateChain = try NIOSSLCertificate.fromPEMBytes(bytes).map { .certificate($0) }
+        }
+        if let privateKey = config.sslPrivateKey {
+            tlsConfiguration.privateKey = .privateKey(privateKey)
+        }
+        tlsConfiguration.certificateVerification = .none
+        let context = try NIOSSLContext(configuration: tlsConfiguration)
+        return try NIOSSLClientHandler(context: context, serverHostname: tlsServerName(for: config.hostname))
+    }
+
+    /// The name to send in TLS's server name indication: the host name, or none
+    /// for an IP address, which SNI does not allow and NIOSSL refuses.
+    internal static func tlsServerName(for host: String?) -> String? {
+        guard let host, !host.isEmpty else { return nil }
+        let address = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if inet_pton(AF_INET, address, &v4) == 1 || inet_pton(AF_INET6, address, &v6) == 1 {
+            return nil
+        }
+        return host
+    }
+
     /// Creates a new connection with provided configuration and sychronization objects.
     ///
     /// If you would like to specialize the `NIO.ClientBootstrap` that the connection communicates on, override the default by passing it in as `configuredTCPClient`.
@@ -59,27 +88,31 @@ extension RedisConnection {
         var future = client
             .connect(to: config.address)
             .flatMap { channel -> EventLoopFuture<RedisConnection> in
-                if config.sslMode ?? false {
-                    var tlsConfiguration: TLSConfiguration = TLSConfiguration.makeClientConfiguration()
-                  
-                    if let bytes = config.sslClientCertificate, let certificate = try? NIOSSLCertificate.fromPEMBytes(bytes) {
-                      tlsConfiguration.certificateChain = certificate.map { .certificate($0) }
-                    }
-                  
-                    if let privateKey = config.sslPrivateKey {
-                      tlsConfiguration.privateKey = .privateKey(privateKey)
-                    }
-                  
-                    tlsConfiguration.certificateVerification = .none
-                    if let sslContext = try? NIOSSLContext(configuration: tlsConfiguration) {
-                        if let handler = try? NIOSSLClientHandler(context: sslContext, serverHostname: config.hostname) {
-                            return channel.pipeline.addHandlers([handler], position: .first).map { _ in
-                              RedisConnection(configuredRESPChannel: channel, defaultLogger: config.defaultLogger)
-                            }
-                        }
-                    }
+                guard config.sslMode ?? false else {
+                    return eventLoop.makeSucceededFuture(RedisConnection(configuredRESPChannel: channel, defaultLogger: config.defaultLogger))
                 }
-                return eventLoop.makeSucceededFuture(RedisConnection(configuredRESPChannel: channel, defaultLogger: config.defaultLogger))
+                // TLS was asked for, so the connection never goes on in plain text.
+                // It is made only once the handshake is done: TLS that cannot be
+                // set up, or a server that does not speak it, fails it here.
+                do {
+                    let handler = try makeTLSHandler(for: config)
+                    let handshake = TLSHandshakeWaiter(promise: channel.eventLoop.makePromise())
+                    let deadline = channel.eventLoop.scheduleTask(in: config.tlsHandshakeTimeout) {
+                        handshake.fail(RedisClientError.tlsHandshakeTimedOut)
+                    }
+                    return channel.pipeline.addHandlers([handler, handshake], position: .first)
+                        .flatMap { handshake.promise.futureResult }
+                        .flatMap { channel.pipeline.removeHandler(handshake) }
+                        .always { _ in deadline.cancel() }
+                        .flatMapError { error in
+                            channel.close(promise: nil)
+                            return eventLoop.makeFailedFuture(error)
+                        }
+                        .map { RedisConnection(configuredRESPChannel: channel, defaultLogger: config.defaultLogger) }
+                } catch {
+                    channel.close(promise: nil)
+                    return eventLoop.makeFailedFuture(error)
+                }
             }
 
         // if a password is specified, use it to authenticate before further operations happen
@@ -560,5 +593,42 @@ extension RedisConnection {
                     }
             }
             .hop(to: finalEventLoop)
+    }
+}
+
+/// Waits for the TLS handshake to finish. It sits right after the TLS handler
+/// until then, and is removed once the handshake is done.
+private final class TLSHandshakeWaiter: ChannelInboundHandler, RemovableChannelHandler {
+    typealias InboundIn = NIOAny
+
+    let promise: EventLoopPromise<Void>
+    private var settled = false
+
+    init(promise: EventLoopPromise<Void>) {
+        self.promise = promise
+    }
+
+    func fail(_ error: Error) {
+        guard !settled else { return }
+        settled = true
+        promise.fail(error)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if case TLSUserEvent.handshakeCompleted = event, !settled {
+            settled = true
+            promise.succeed(())
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        fail(error)
+        context.fireErrorCaught(error)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        fail(RedisClientError.connectionClosed)
+        context.fireChannelInactive()
     }
 }
